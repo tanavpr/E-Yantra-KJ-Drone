@@ -1,1 +1,280 @@
+#!/usr/bin/env python3
 
+import cv2
+import numpy as np
+import argparse
+from pathlib import Path
+
+def main():
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--image", required=True)
+    args = parser.parse_args()
+
+    image = cv2.imread(args.image)
+
+    if image is None:
+        print("Error: Could not load image:", args.image)
+        return
+
+    dictionary = cv2.aruco.getPredefinedDictionary(
+        cv2.aruco.DICT_4X4_250
+    )
+
+    parameters = cv2.aruco.DetectorParameters()
+
+    detector = cv2.aruco.ArucoDetector(
+        dictionary,
+        parameters
+    )
+
+    corners, ids, rejected = detector.detectMarkers(image)
+
+    if ids is None:
+        print("No ArUco markers detected.")
+        return
+
+    detected_ids = ids.flatten().tolist()
+
+    print("Detected marker IDs:", detected_ids)
+
+    marker_points = {}
+
+    image_center = np.array([
+        image.shape[1] / 2,
+        image.shape[0] / 2
+    ])
+
+    for marker_id, marker_corners in zip(detected_ids, corners):
+
+        points = marker_corners[0]
+
+        distances = np.linalg.norm(points - image_center, axis=1)
+        inner_corner = points[np.argmin(distances)]
+
+        marker_points[marker_id] = inner_corner
+
+    required_ids = [80, 85, 90, 95]
+
+    if not all(marker_id in marker_points for marker_id in required_ids):
+        print("Error: One or more required markers are missing.")
+        return
+
+    # Source points: corners of the arena in the original image
+    source_points = np.float32([
+        marker_points[80],  # top-left
+        marker_points[85],  # top-right
+        marker_points[90],  # bottom-right
+        marker_points[95]   # bottom-left
+    ])
+
+    # Destination points: a perfect 900 x 900 square
+    destination_points = np.float32([
+        [0, 0],
+        [899, 0],
+        [899, 899],
+        [0, 899]
+    ])
+
+    # Calculate perspective transformation
+    transform_matrix = cv2.getPerspectiveTransform(
+        source_points,
+        destination_points
+    )
+
+    # Warp the arena
+    arena = cv2.warpPerspective(
+        image,
+        transform_matrix,
+        (900, 900)
+    )
+
+   
+
+    print("Perspective transform successful.")
+
+        # --------------------------------------------------
+    # Detect survivors by colour
+    # --------------------------------------------------
+
+    # Convert the arena from BGR to HSV
+    hsv = cv2.cvtColor(arena, cv2.COLOR_BGR2HSV)
+
+    # -----------------------------
+    # RED mask
+    # -----------------------------
+    red_lower1 = np.array([0, 100, 100])
+    red_upper1 = np.array([10, 255, 255])
+
+    red_lower2 = np.array([170, 100, 100])
+    red_upper2 = np.array([179, 255, 255])
+
+    red_mask1 = cv2.inRange(hsv, red_lower1, red_upper1)
+    red_mask2 = cv2.inRange(hsv, red_lower2, red_upper2)
+
+    red_mask = cv2.bitwise_or(red_mask1, red_mask2)
+
+    # -----------------------------
+    # YELLOW mask
+    # -----------------------------
+    yellow_lower = np.array([20, 100, 100])
+    yellow_upper = np.array([40, 255, 255])
+
+    yellow_mask = cv2.inRange(
+        hsv,
+        yellow_lower,
+        yellow_upper
+    )
+
+    # -----------------------------
+    # Find contours
+    # -----------------------------
+    red_contours, _ = cv2.findContours(
+        red_mask,
+        cv2.RETR_EXTERNAL,
+        cv2.CHAIN_APPROX_SIMPLE
+    )
+
+    yellow_contours, _ = cv2.findContours(
+        yellow_mask,
+        cv2.RETR_EXTERNAL,
+        cv2.CHAIN_APPROX_SIMPLE
+    )
+
+    # Store survivor centres
+    critical_centres = []
+    stable_centres = []
+
+    # Minimum contour area to ignore tiny noise
+    MIN_AREA = 200
+
+    # -----------------------------
+    # Red survivor centres
+    # -----------------------------
+    for contour in red_contours:
+
+        area = cv2.contourArea(contour)
+
+        if area < MIN_AREA:
+            continue
+
+        moments = cv2.moments(contour)
+
+        if moments["m00"] == 0:
+            continue
+
+        cx = moments["m10"] / moments["m00"]
+        cy = moments["m01"] / moments["m00"]
+
+        critical_centres.append((cx, cy))
+
+    # -----------------------------
+    # Yellow survivor centres
+    # -----------------------------
+    for contour in yellow_contours:
+
+        area = cv2.contourArea(contour)
+
+        if area < MIN_AREA:
+            continue
+
+        moments = cv2.moments(contour)
+
+        if moments["m00"] == 0:
+            continue
+
+        cx = moments["m10"] / moments["m00"]
+        cy = moments["m01"] / moments["m00"]
+
+        stable_centres.append((cx, cy))
+
+    print("Critical survivor centres:", critical_centres)
+    print("Stable survivor centres:", stable_centres)
+
+        # --------------------------------------------------
+    # Create the 11 x 11 grid intersections
+    # --------------------------------------------------
+
+    grid_points = []
+
+    letters = "ABCDEFGHIJK"
+
+    for row in range(1, 12):
+
+        for col in range(11):
+
+            x = (col + 1) * 75
+            y = row * 75
+
+            label = f"{letters[col]}{row}"
+
+            grid_points.append((label, x, y))
+
+    # --------------------------------------------------
+    # Find nearest grid intersection
+    # --------------------------------------------------
+
+    def nearest_grid_point(center):
+
+        cx, cy = center
+
+        best_label = None
+        best_distance = float("inf")
+
+        for label, x, y in grid_points:
+
+            distance = (cx - x) ** 2 + (cy - y) ** 2
+
+            if distance < best_distance:
+
+                best_distance = distance
+                best_label = label
+
+        return best_label
+
+    # Convert survivor centres to labels
+    critical_labels = [
+        nearest_grid_point(center)
+        for center in critical_centres
+    ]
+
+    stable_labels = [
+        nearest_grid_point(center)
+        for center in stable_centres
+    ]
+
+    print("Critical survivor locations:", critical_labels)
+    print("Stable survivor locations:", stable_labels)
+
+        # --------------------------------------------------
+    # Write results file
+    # --------------------------------------------------
+
+    input_path = Path(args.image)
+
+    output_path = input_path.with_name(
+        input_path.stem + "_results.txt"
+    )
+
+    # Sort IDs and labels for deterministic output
+    detected_ids.sort()
+    critical_labels.sort()
+    stable_labels.sort()
+
+    with open(output_path, "w") as file:
+
+        file.write(f"Detected marker IDs: {detected_ids}\n")
+        file.write("\n")
+        file.write(
+            f"Critical Survivors: {', '.join(critical_labels)}\n"
+        )
+        file.write(
+            f"Stable Survivors: {', '.join(stable_labels)}\n"
+        )
+
+    print("Results written to:", output_path)
+        
+
+
+if __name__ == "__main__":
+    main()
