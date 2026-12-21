@@ -1,0 +1,388 @@
+#!/usr/bin/env python3
+'''
+Task 3A waypoint_service
+  - detects critical (red) + stable (yellow) survivors and black obstacles on one /image_raw frame
+  - inflates obstacles into off-limits areas
+  - GetWaypoints     : critical route  F6 -> 3 critical survivors (best order, obstacle-free)
+  - GetStableRoute   : stable route    switch position -> 3 stable survivors -> F6
+marker_ids tags: '<node>_survivor' for a survivor, 'F6_home' for the final F6, '<node>' for pass-through points
+'''
+import json
+import itertools
+import heapq
+import math
+import os
+import threading
+
+import numpy as np
+import cv2
+import rclpy
+from rclpy.node import Node
+from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.executors import MultiThreadedExecutor
+from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy
+from sensor_msgs.msg import Image
+from geometry_msgs.msg import Pose
+from waypoint_navigation.srv import GetWaypoints, GetStableRoute
+
+Z_HOVER = 13.0
+START = 'F6'
+CSV_PATH = os.path.expanduser('~/pico_ws/src/swift_pico/src/grid_whycode_coordinates.json')
+DEBUG_IMG = os.path.expanduser('~/task3a_plan.png')
+
+CELL = 75                       # px between grid nodes on the 900x900 rectified frame
+# Off-limits clearance around each obstacle, in px (75 px = 1 cell ~ 0.5 whycode units).
+# Tried from the largest down; a leg uses the largest clearance that still connects it.
+MARGINS = [45, 34, 24, 12, 0]
+
+
+# ---------------- Vision (Task 1A pipeline, extended) ----------------
+def _corner_markers(img):
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    dictionary = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_250)
+    detector = cv2.aruco.ArucoDetector(dictionary, cv2.aruco.DetectorParameters())
+    corners, ids, _ = detector.detectMarkers(gray)
+    return corners, ids
+
+
+def _rectify(img, corners, ids):
+    ids = ids.flatten().tolist()
+    centre = np.array([img.shape[1] / 2, img.shape[0] / 2])
+    pts = {}
+    for mid, mc in zip(ids, corners):
+        p = mc[0]
+        pts[mid] = p[np.argmin(np.linalg.norm(p - centre, axis=1))]
+    src = np.float32([pts[80], pts[85], pts[90], pts[95]])
+    dst = np.float32([[0, 0], [900, 0], [900, 900], [0, 900]])
+    return cv2.warpPerspective(img, cv2.getPerspectiveTransform(src, dst), (900, 900))
+
+
+def _node_of(cx, cy):
+    xi = max(1, min(11, round(cx / CELL)))
+    yi = max(1, min(11, round(cy / CELL)))
+    return f'{chr(65 + xi - 1)}{yi}'
+
+
+def _blobs(mask, amin, amax, keep=3):
+    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    good = []
+    for c in cnts:
+        a = cv2.contourArea(c)
+        if amin < a < amax:
+            M = cv2.moments(c)
+            if M['m00'] == 0:
+                continue
+            good.append((a, M['m10'] / M['m00'], M['m01'] / M['m00']))
+    good.sort(reverse=True)
+    out = []
+    for a, cx, cy in good:
+        n = _node_of(cx, cy)
+        if n not in out:
+            out.append(n)
+        if len(out) == keep:
+            break
+    return out
+
+
+def detect_scene(rect):
+    hsv = cv2.cvtColor(rect, cv2.COLOR_BGR2HSV)
+    red = cv2.add(cv2.inRange(hsv, (0, 100, 100), (10, 255, 255)),
+                  cv2.inRange(hsv, (160, 100, 100), (180, 255, 255)))
+    yellow = cv2.inRange(hsv, (18, 90, 100), (38, 255, 255))
+    critical = _blobs(red, 200, 9000)
+    stable = _blobs(yellow, 200, 9000)
+
+    # black obstacles: dark + low saturation, cleaned up
+    black = cv2.inRange(hsv, (0, 0, 0), (180, 110, 60))
+    k = cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7))
+    black = cv2.morphologyEx(black, cv2.MORPH_OPEN, k)
+    black = cv2.morphologyEx(black, cv2.MORPH_CLOSE, k)
+    cnts, _ = cv2.findContours(black, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    obst = np.zeros(black.shape, np.uint8)
+    f6 = (6 * CELL, 6 * CELL)
+    blobs = []
+    for c in cnts:
+        a = cv2.contourArea(c)
+        if a < 2500:
+            continue
+        x, y, w, h = cv2.boundingRect(c)
+        if w > 600 or h > 600:                 # not an obstacle (frame border etc.)
+            continue
+        M = cv2.moments(c)
+        cx, cy = M['m10'] / M['m00'], M['m01'] / M['m00']
+        if math.hypot(cx - f6[0], cy - f6[1]) < 70 and a < 9000:
+            continue                           # the drone sitting on F6
+        blobs.append((a, c))
+    blobs.sort(key=lambda b: -b[0])
+    for a, c in blobs[:3]:
+        cv2.drawContours(obst, [c], -1, 255, -1)
+    return critical, stable, obst, [c for _, c in blobs[:3]]
+
+
+# ---------------- Planner ----------------
+class Planner:
+    def __init__(self, grid, obst_mask):
+        self.grid = grid
+        # pixel <-> whycode affine maps, fitted on the grid nodes
+        names = list(grid)
+        P = np.array([[(ord(n[0]) - 64) * CELL, int(n[1:]) * CELL, 1.0] for n in names])
+        W = np.array([[grid[n][0], grid[n][1], 1.0] for n in names])
+        self.p2w = np.linalg.lstsq(P, W[:, :2], rcond=None)[0]
+        self.w2p = np.linalg.lstsq(W, P[:, :2], rcond=None)[0]
+        self.masks = {}
+        for m in MARGINS:
+            if m > 0:
+                k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * m + 1, 2 * m + 1))
+                self.masks[m] = cv2.dilate(obst_mask, k)
+            else:
+                self.masks[m] = obst_mask.copy()
+        self.edge_cache = {}
+        a, b = grid.get('F6'), grid.get('G6')
+        self.spacing = math.hypot(a[0] - b[0], a[1] - b[1]) if a and b else 0.5
+
+    def px(self, w):
+        p = np.array([w[0], w[1], 1.0]) @ self.w2p
+        return float(p[0]), float(p[1])
+
+    def blocked(self, w, m):
+        x, y = self.px(w)
+        xi, yi = int(round(x)), int(round(y))
+        if not (0 <= xi < 900 and 0 <= yi < 900):
+            return False
+        return self.masks[m][yi, xi] > 0
+
+    def seg_free(self, a, b, m):
+        (x0, y0), (x1, y1) = self.px(a), self.px(b)
+        n = int(max(abs(x1 - x0), abs(y1 - y0)) / 2) + 2
+        mask = self.masks[m]
+        for t in np.linspace(0.0, 1.0, n):
+            xi = int(round(x0 + (x1 - x0) * t))
+            yi = int(round(y0 + (y1 - y0) * t))
+            if 0 <= xi < 900 and 0 <= yi < 900 and mask[yi, xi]:
+                return False
+        return True
+
+    def _nbrs(self, name, m):
+        key = (name, m)
+        if key in self.edge_cache:
+            return self.edge_cache[key]
+        c, r = name[0], int(name[1:])
+        out = []
+        for dc in (-1, 0, 1):
+            for dr in (-1, 0, 1):
+                if dc == 0 and dr == 0:
+                    continue
+                n = f'{chr(ord(c) + dc)}{r + dr}'
+                if n in self.grid and not self.blocked(self.grid[n], m) \
+                        and self.seg_free(self.grid[name], self.grid[n], m):
+                    out.append(n)
+        self.edge_cache[key] = out
+        return out
+
+    def _path(self, a, b, m):
+        '''a, b: (x, y). Returns list of points a..b, or None.'''
+        if self.blocked(a, m) or self.blocked(b, m):
+            return None
+        if self.seg_free(a, b, m):
+            return [a, b]
+        d = lambda p, q: math.hypot(p[0] - q[0], p[1] - q[1])
+        free = [n for n in self.grid if not self.blocked(self.grid[n], m)]
+        srcs = [n for n in free if d(self.grid[n], a) < 1.6 * self.spacing and self.seg_free(a, self.grid[n], m)]
+        dsts = {n for n in free if d(self.grid[n], b) < 1.6 * self.spacing and self.seg_free(self.grid[n], b, m)}
+        if not srcs or not dsts:
+            return None
+        best, prev, pq = {}, {}, []
+        for s in srcs:
+            best[s] = d(a, self.grid[s])
+            heapq.heappush(pq, (best[s], s))
+        end = None
+        while pq:
+            du, u = heapq.heappop(pq)
+            if du > best.get(u, 1e18):
+                continue
+            if u == '__goal__':
+                end = u
+                break
+            if u in dsts:
+                nd = du + d(self.grid[u], b)
+                if nd < best.get('__goal__', 1e18):
+                    best['__goal__'], prev['__goal__'] = nd, u
+                    heapq.heappush(pq, (nd, '__goal__'))
+            for v in self._nbrs(u, m):
+                nd = du + d(self.grid[u], self.grid[v])
+                if nd < best.get(v, 1e18) - 1e-9:
+                    best[v], prev[v] = nd, u
+                    heapq.heappush(pq, (nd, v))
+        if end is None:
+            return None
+        names, u = [], prev['__goal__']
+        while u in prev:
+            names.append(u)
+            u = prev[u]
+        names.append(u)
+        pts = [a] + [self.grid[n] for n in reversed(names)] + [b]
+        return self._shortcut(pts, m)
+
+    def _shortcut(self, pts, m):
+        out, i = [pts[0]], 0
+        while i < len(pts) - 1:
+            j = len(pts) - 1
+            while j > i + 1 and not self.seg_free(pts[i], pts[j], m):
+                j -= 1
+            out.append(pts[j])
+            i = j
+        return out
+
+    def leg(self, a, b):
+        for m in MARGINS:
+            p = self._path(a, b, m)
+            if p:
+                return sum(math.hypot(p[k + 1][0] - p[k][0], p[k + 1][1] - p[k][1])
+                           for k in range(len(p) - 1)), p
+        return math.hypot(b[0] - a[0], b[1] - a[1]), [a, b]   # last resort
+
+    def tour(self, start_xy, targets, end_xy=None):
+        '''best visiting order; returns list of (point, name, is_target)'''
+        pts = {t: self.grid[t] for t in targets}
+        cache = {}
+
+        def L(p, q):
+            k = (p, q)
+            if k not in cache:
+                cache[k] = self.leg(p, q)
+            return cache[k]
+
+        best = None
+        for order in itertools.permutations(targets):
+            seq = [tuple(start_xy)] + [pts[t] for t in order] + ([tuple(end_xy)] if end_xy else [])
+            cost = sum(L(seq[k], seq[k + 1])[0] for k in range(len(seq) - 1))
+            if best is None or cost < best[0]:
+                best = (cost, order, seq)
+        _, order, seq = best
+        tags = list(order) + (['__end__'] if end_xy else [])
+        route = []
+        for k in range(len(seq) - 1):
+            path = L(seq[k], seq[k + 1])[1]
+            for p in path[1:-1]:
+                route.append((p, self.name_near(p), False))
+            route.append((seq[k + 1], tags[k], True))
+        return route
+
+    def name_near(self, p):
+        return min(self.grid, key=lambda n: math.hypot(self.grid[n][0] - p[0], self.grid[n][1] - p[1]))
+
+
+def load_grid():
+    with open(CSV_PATH) as f:
+        d = json.load(f)
+    return {k.strip().upper(): (float(v['x']), float(v['y'])) for k, v in d.items()}
+
+
+# ---------------- ROS 2 node ----------------
+class WaypointService(Node):
+    def __init__(self):
+        super().__init__('waypoint_service')
+        self.cb = ReentrantCallbackGroup()
+        self.grid = load_grid()
+        self.ready = threading.Event()
+        self.planner = None
+        self.critical_route = []
+        self.stable = []
+
+        qos = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
+                         durability=DurabilityPolicy.TRANSIENT_LOCAL)
+        self.image_sub = self.create_subscription(Image, '/image_raw', self.image_cb, qos,
+                                                  callback_group=self.cb)
+        self.create_service(GetWaypoints, 'get_waypoints', self.critical_cb, callback_group=self.cb)
+        self.create_service(GetStableRoute, 'get_stable_route', self.stable_cb, callback_group=self.cb)
+        self.get_logger().info('Waypoint service up. Waiting for /image_raw...')
+
+    def image_cb(self, msg):
+        if self.ready.is_set():
+            return
+        from cv_bridge import CvBridge
+        img = CvBridge().imgmsg_to_cv2(msg, 'bgr8')
+        corners, ids = _corner_markers(img)
+        rect = _rectify(img, corners, ids)
+        critical, stable, obst, cnts = detect_scene(rect)
+        critical = [n for n in critical if n in self.grid]
+        self.stable = [n for n in stable if n in self.grid]
+        self.get_logger().info(f'Critical: {critical}  Stable: {self.stable}  Obstacles: {len(cnts)}')
+
+        self.planner = Planner(self.grid, obst)
+        self.critical_route = self.planner.tour(self.grid[START], critical)
+        self.get_logger().info('Critical route: ' + ' -> '.join(t for _, t, _ in self.critical_route))
+        self._draw(rect, cnts, critical)
+
+        self.destroy_subscription(self.image_sub)
+        self.ready.set()
+
+    def _draw(self, rect, cnts, critical):
+        try:
+            im = rect.copy()
+            ov = im.copy()
+            ov[self.planner.masks[MARGINS[0]] > 0] = (0, 140, 255)
+            im = cv2.addWeighted(ov, 0.35, im, 0.65, 0)
+            cv2.drawContours(im, cnts, -1, (255, 0, 255), 3)
+            for n in critical:
+                cv2.circle(im, tuple(int(v) for v in self.planner.px(self.grid[n])), 18, (0, 0, 255), 3)
+            for n in self.stable:
+                cv2.circle(im, tuple(int(v) for v in self.planner.px(self.grid[n])), 18, (0, 255, 255), 3)
+            prev = self.grid[START]
+            for p, _, _ in self.critical_route:
+                a = tuple(int(v) for v in self.planner.px(prev))
+                b = tuple(int(v) for v in self.planner.px(p))
+                cv2.line(im, a, b, (0, 255, 0), 3)
+                prev = p
+            cv2.imwrite(DEBUG_IMG, im)
+            self.get_logger().info(f'Plan drawn to {DEBUG_IMG}')
+        except Exception as e:  # debug only
+            self.get_logger().warn(f'draw failed: {e}')
+
+    def _fill(self, response, route):
+        response.waypoints.header.frame_id = 'whycode'
+        response.waypoints.header.stamp = self.get_clock().now().to_msg()
+        response.waypoints.poses = []
+        response.marker_ids = []
+        for (x, y), tag in route:
+            p = Pose()
+            p.position.x, p.position.y, p.position.z = float(x), float(y), Z_HOVER
+            p.orientation.w = 1.0
+            response.waypoints.poses.append(p)
+            response.marker_ids.append(tag)
+        return response
+
+    def critical_cb(self, request, response):
+        self.ready.wait()
+        route = [(p, f'{t}_survivor' if tgt else t) for p, t, tgt in self.critical_route]
+        self.get_logger().info(f'Sent critical route ({len(route)} waypoints)')
+        return self._fill(response, route)
+
+    def stable_cb(self, request, response):
+        self.ready.wait()
+        s = (request.start.x, request.start.y)
+        self.get_logger().info(f'Re-plan stable route from ({s[0]:.2f}, {s[1]:.2f})')
+        route = self.planner.tour(s, self.stable, end_xy=self.grid[START])
+        route = [(p, 'F6_home' if t == '__end__' else (f'{t}_survivor' if tgt else t))
+                 for p, t, tgt in route]
+        self.get_logger().info('Stable route: ' + ' -> '.join(t for _, t in route))
+        return self._fill(response, route)
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = WaypointService()
+    ex = MultiThreadedExecutor(num_threads=4)
+    ex.add_node(node)
+    try:
+        ex.spin()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()
