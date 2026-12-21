@@ -1,0 +1,353 @@
+#!/usr/bin/env python3
+'''
+Task 3A action server (waypoint_navigation) + Task 2A PID controller.
+Goal semantics (NavToWaypoint is unchanged):
+  hover=False            -> pass-through point, succeed as soon as the drone is close (no stop)
+  hover=True, z < 14.5   -> hold inside the sphere: 1 s at Z=13 (Visit/Hover), 2 s at Z=14 (Save)
+  hover=True, z >= 14.5  -> land at (x, y): slow descent, cut throttle on the ground, disarm
+Cancel -> stop the goal and hold the drone where it is.
+Publishes: /drone_command, /pos_error, /controller_heartbeat
+Subscribes: /whycode_node/markers
+'''
+import math
+import threading
+import time
+
+import rclpy
+from rclpy.node import Node
+from rclpy.action import ActionServer, GoalResponse, CancelResponse
+from rclpy.callback_groups import ReentrantCallbackGroup
+from rclpy.executors import MultiThreadedExecutor
+
+from geometry_msgs.msg import PoseStamped
+from std_msgs.msg import Header
+from swift_msgs.msg import SwiftMsgs
+from whycode_interfaces.msg import MarkerArray
+from error_msg.msg import Error
+from waypoint_navigation.action import NavToWaypoint
+
+R_HOLD = 0.37       # internal hold sphere radius (scoring sphere is 0.4)
+VISIT_HOLD = 1.10   # s, scoring needs 1.0
+SAVE_HOLD = 2.10    # s, scoring needs 2.0
+PASS_TOL = 1.0      # drone may lag this far behind its setpoint when a pass-through point is passed
+CARROT_TOL = 0.25   # setpoint distance at which a pass-through point is passed
+LAND_Z = 14.5       # goal z at/above this means "land"
+GROUND_Z = 14.6     # below this height (z >= 14.6, ground ~15.0) cut throttle and drop the last bit
+DESCENT_RATE = 1.0  # units/s setpoint ramp while landing
+
+
+class PicoServer(Node):
+    def __init__(self):
+        super().__init__('pico_server')
+        self.cb_group = ReentrantCallbackGroup()
+        self.lock = threading.Lock()
+
+        self.current_state = [0.0, 0.0, 0.0]
+        self.desired_state = [0.0, 0.0, 13.0]   # take off to altitude until first goal arrives
+        self.yaw = 0.0
+        self.desired_yaw = None                 # captured from first marker reading
+        self.have_marker = False
+        self.landed = False
+        self.pass_mode = False                  # True: fly through the point without slowing down
+        self.goal_set = False
+
+        self.cmd = SwiftMsgs()
+        self.cmd.rc_roll = 1500
+        self.cmd.rc_pitch = 1500
+        self.cmd.rc_yaw = 1500
+        self.cmd.rc_throttle = 1500
+
+        # ---- Task 2A gains ----
+        # ---- Task 2A gains ----
+        for name, default in [('kp_xy', 35.0), ('ki_xy', 0.1), ('kd_xy', 70.0),
+                              ('kp_z', 40.0), ('ki_z', 1.2), ('kd_z', 53.0),
+                              ('vmax', 4.0), ('tau', 0.6),
+                              ('fd', 0.15), ('umax_xy', 150.0)]:
+            self.declare_parameter(name, default)
+        gp = lambda n: self.get_parameter(n).value
+        self.Kp = [gp('kp_xy'), gp('kp_xy'), gp('kp_z')]
+        self.Ki = [gp('ki_xy'), gp('ki_xy'), gp('ki_z')]
+        self.Kd = [gp('kd_xy'), gp('kd_xy'), gp('kd_z')]
+        self.fd = gp('fd')                      # derivative low-pass time constant (s), x/y only
+        self.umax_xy = gp('umax_xy')            # cap on x/y command around 1500 (limits tilt)
+        self.dfilt = [0.0, 0.0, 0.0]
+        self.last_marker = time.time()
+        self.tau = gp('tau')                    # setpoint slow-down time constant (s), 0 = off
+        self.vmax = gp('vmax')                  # max xy speed of the moving setpoint (units/s), 0 = off
+        self.goal_state = list(self.desired_state)
+        self.carrot = None
+        self.get_logger().info(f'Kp={self.Kp} Ki={self.Ki} Kd={self.Kd} vmax={self.vmax} tau={self.tau} fd={self.fd} umax={self.umax_xy}')
+        self.Kp_yaw = 100.0      # P on yaw; flip sign if the drone spins away
+        self.error = [0.0, 0.0, 0.0]
+        self.prev_error = [0.0, 0.0, 0.0]
+        self.error_sum = [0.0, 0.0, 0.0]
+        self.max_values = [2000, 2000, 2000]
+        self.min_values = [1000, 1000, 1000]
+        self.pid_output = [0.0, 0.0, 0.0]
+        self.sample_time = 0.033
+        self.first_pid = True
+
+        self.command_pub = self.create_publisher(SwiftMsgs, '/drone_command', 10)
+        self.pos_error_pub = self.create_publisher(Error, '/pos_error', 10)
+        self.heartbeat_pub = self.create_publisher(Header, '/controller_heartbeat', 10)
+
+        self.create_subscription(MarkerArray, '/whycode_node/markers',
+                                 self.whycode_callback, 1, callback_group=self.cb_group)
+
+        self.publish_heartbeat()
+        self.create_timer(0.1, self.publish_heartbeat, callback_group=self.cb_group)
+
+        time.sleep(0.5)
+        self.arm()
+        self.create_timer(self.sample_time, self.pid, callback_group=self.cb_group)
+
+        self.action_server = ActionServer(
+            self, NavToWaypoint, 'waypoint_navigation',
+            execute_callback=self.execute_cb,
+            goal_callback=lambda g: GoalResponse.ACCEPT,
+            cancel_callback=lambda c: CancelResponse.ACCEPT,
+            callback_group=self.cb_group)
+        self.get_logger().info('Action server ready on /waypoint_navigation')
+
+    # ---------------- drone helpers ----------------
+    def publish_heartbeat(self):
+        hb = Header()
+        hb.stamp = self.get_clock().now().to_msg()
+        hb.frame_id = 'pico_controller_active'
+        self.heartbeat_pub.publish(hb)
+
+    def disarm(self):
+        self.cmd.rc_roll = 1000
+        self.cmd.rc_yaw = 1000
+        self.cmd.rc_pitch = 1000
+        self.cmd.rc_throttle = 1000
+        self.cmd.rc_aux4 = 1000
+        self.command_pub.publish(self.cmd)
+
+    def arm(self):
+        self.disarm()
+        self.cmd.rc_roll = 1500
+        self.cmd.rc_yaw = 1500
+        self.cmd.rc_pitch = 1500
+        self.cmd.rc_throttle = 1500
+        self.cmd.rc_aux4 = 2000
+        self.command_pub.publish(self.cmd)
+
+    def whycode_callback(self, msg):
+        if not msg.markers:
+            return
+        pose = msg.markers[0].position
+        self.current_state[0] = pose.position.x
+        self.current_state[1] = pose.position.y
+        self.current_state[2] = pose.position.z
+        # yaw from quaternion (if your boilerplate already gives a yaw value, use that instead)
+        q = pose.orientation
+        self.yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y),
+                              1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+        if self.desired_yaw is None:
+            self.desired_yaw = self.yaw
+        if not self.goal_set:                    # take off straight up from where we stand
+            with self.lock:
+                self.goal_state[0], self.goal_state[1] = pose.position.x, pose.position.y
+        self.have_marker = True
+        self.last_marker = time.time()
+
+    # ---------------- controller (Task 2A) ----------------
+    def set_target(self, x, y, z, reset=True):
+        with self.lock:
+            self.goal_set = True
+            self.goal_state = [x, y, z]
+            if reset:
+                self.error_sum[0] = self.error_sum[1] = 0.0   # reset x/y integral, keep z (hover thrust)
+                self.first_pid = True              # avoid derivative kick
+
+    def hold_here(self):
+        self.pass_mode = False
+        cx, cy, cz = self.current_state
+        with self.lock:
+            self.goal_set = True
+            self.goal_state = [cx, cy, min(14.0, max(13.0, cz))]
+            self.carrot = [cx, cy]
+
+    def pid(self):
+        if self.landed:
+            self.cmd.rc_roll = self.cmd.rc_pitch = self.cmd.rc_yaw = 1500
+            self.cmd.rc_throttle = 1000
+            self.command_pub.publish(self.cmd)
+            return
+        if not self.have_marker:
+            return
+        if time.time() - self.last_marker > 0.4:      # marker lost: level out instead of running away
+            self.cmd.rc_pitch = 1500
+            self.cmd.rc_roll = 1500
+            self.command_pub.publish(self.cmd)
+            self.first_pid = True
+            return
+        with self.lock:
+            goal = list(self.goal_state)
+        if self.carrot is None:
+            self.carrot = [self.current_state[0], self.current_state[1]]
+        for i in range(2):
+            d = goal[i] - self.carrot[i]
+            if self.tau > 0 and not self.pass_mode:
+                d *= min(1.0, self.sample_time / self.tau)   # slow down smoothly near the goal
+            if self.vmax > 0:
+                step = self.vmax * self.sample_time
+                d = max(-step, min(step, d))
+            self.carrot[i] += d
+        desired = [self.carrot[0], self.carrot[1], goal[2]]
+        for i in range(3):
+            self.error[i] = desired[i] - self.current_state[i]
+            if self.first_pid:
+                self.prev_error[i] = self.error[i]
+            if i < 2 and abs(self.error[i]) > 1.0:
+                self.error_sum[i] = 0.0        # no integral build-up on the way
+            else:
+                self.error_sum[i] += self.error[i] * self.sample_time
+            self.error_sum[i] = max(-1000, min(1000, self.error_sum[i]))
+            raw = (self.error[i] - self.prev_error[i]) / self.sample_time
+            if i < 2:
+                if self.first_pid:
+                    self.dfilt[i] = 0.0
+                alpha = self.sample_time / (self.fd + self.sample_time)
+                self.dfilt[i] += alpha * (raw - self.dfilt[i])
+                derivative = self.dfilt[i]
+            else:
+                derivative = raw
+            out = (self.Kp[i] * self.error[i] + self.Ki[i] * self.error_sum[i]
+                   + self.Kd[i] * derivative + 1500)
+            if i < 2:
+                out = max(1500 - self.umax_xy, min(1500 + self.umax_xy, out))
+            self.pid_output[i] = max(self.min_values[i], min(self.max_values[i], out))
+            self.prev_error[i] = self.error[i]
+        self.first_pid = False
+
+        self.cmd.rc_pitch = int(self.pid_output[0])
+        self.cmd.rc_roll = int(self.pid_output[1])
+        self.cmd.rc_throttle = 1500 - (int(self.pid_output[2]) - 1500)
+
+        # yaw: simple P controller
+        yaw_err = self.desired_yaw - self.yaw
+        yaw_err = math.atan2(math.sin(yaw_err), math.cos(yaw_err))
+        self.cmd.rc_yaw = int(max(1300, min(1700, 1500 + self.Kp_yaw * yaw_err)))
+
+        self.command_pub.publish(self.cmd)
+
+        e = Error()
+        e.pitch_error = float(self.error[0])
+        e.roll_error = float(self.error[1])
+        e.throttle_error = float(self.error[2])
+        self.pos_error_pub.publish(e)
+
+    # ---------------- action ----------------
+    def _feedback(self, goal_handle, feedback):
+        cx, cy, cz = self.current_state
+        fb = PoseStamped()
+        fb.header.stamp = self.get_clock().now().to_msg()
+        fb.header.frame_id = 'whycode'
+        fb.pose.position.x, fb.pose.position.y, fb.pose.position.z = cx, cy, cz
+        feedback.current_waypoint = fb
+        goal_handle.publish_feedback(feedback)
+        return cx, cy, cz
+
+    def _cancel(self, goal_handle):
+        self.hold_here()
+        goal_handle.canceled()
+        self.get_logger().info('Goal canceled, holding position')
+        return NavToWaypoint.Result()
+
+    def execute_cb(self, goal_handle):
+        wp = goal_handle.request.waypoint.position
+        hover = goal_handle.request.hover
+        target = (wp.x, wp.y, wp.z)
+        feedback = NavToWaypoint.Feedback()
+        start = time.time()
+
+        if hover and wp.z >= LAND_Z:
+            return self._land(goal_handle, target, feedback, start)
+
+        hold = SAVE_HOLD if wp.z > 13.5 else VISIT_HOLD
+        mode = f'hold {hold:.2f}s' if hover else 'pass'
+        self.get_logger().info(f'New goal ({mode}): ({wp.x:.2f}, {wp.y:.2f}, {wp.z:.2f})')
+        self.pass_mode = not hover
+        self.set_target(*target, reset=hover)
+        inside_since = None
+
+        while rclpy.ok():
+            if goal_handle.is_cancel_requested:
+                return self._cancel(goal_handle)
+            cx, cy, cz = self._feedback(goal_handle, feedback)
+            if not hover:
+                c = self.carrot or [cx, cy]
+                if (math.hypot(c[0] - wp.x, c[1] - wp.y) < CARROT_TOL
+                        and math.hypot(cx - wp.x, cy - wp.y) < PASS_TOL and abs(cz - wp.z) < 1.0):
+                    break
+            else:
+                fresh = time.time() - self.last_marker < 0.2
+                inside = fresh and math.dist((cx, cy, cz), target) < R_HOLD
+                now = time.time()
+                if inside:
+                    if inside_since is None:
+                        inside_since = now
+                    elif now - inside_since >= hold:
+                        break
+                else:
+                    inside_since = None
+            time.sleep(0.02)
+
+        goal_handle.succeed()
+        result = NavToWaypoint.Result()
+        result.hov_time = int(round(time.time() - start))
+        return result
+
+    def _land(self, goal_handle, target, feedback, start):
+        self.pass_mode = False
+        self.get_logger().info(f'Landing at ({target[0]:.2f}, {target[1]:.2f})')
+        z_sp = self.goal_state[2]
+        self.set_target(target[0], target[1], z_sp, reset=False)
+        ground_since = None
+        while rclpy.ok():
+            if goal_handle.is_cancel_requested:
+                return self._cancel(goal_handle)
+            cx, cy, cz = self._feedback(goal_handle, feedback)
+            with self.lock:
+                self.error_sum[2] = 0.0          # no stored hover thrust while descending
+            z_sp = min(GROUND_Z + 1.0, z_sp + DESCENT_RATE * 0.02)
+            self.set_target(target[0], target[1], z_sp, reset=False)
+            if cz >= GROUND_Z:
+                ground_since = ground_since or time.time()
+                if time.time() - ground_since > 0.2:
+                    break
+            else:
+                ground_since = None
+            if time.time() - start > 6.0 and cz > 14.2:   # backup: low enough, just drop
+                self.get_logger().warn(f'landing timeout at z={cz:.2f}, cutting throttle')
+                break
+            time.sleep(0.02)
+        self.landed = True                       # pid() now holds throttle at minimum
+        time.sleep(0.6)
+        self.disarm()
+        self.get_logger().info('Landed and disarmed')
+        goal_handle.succeed()
+        result = NavToWaypoint.Result()
+        result.hov_time = int(round(time.time() - start))
+        return result
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = PicoServer()
+    executor = MultiThreadedExecutor(num_threads=6)
+    executor.add_node(node)
+    try:
+        executor.spin()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()
