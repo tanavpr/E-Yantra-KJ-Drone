@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+'''
+Task 3A pico_client
+  critical phase : GetWaypoints -> fly critical route (Visit Z=13 1 s, Save Z=14 2 s at each survivor)
+  Switch         : all 3 critical saved OR 55 s since lift-off -> cancel active goal
+  stable phase   : GetStableRoute(position from last feedback) -> fly stable route -> F6 hover -> land
+'''
+import time
+
+import rclpy
+from rclpy.node import Node
+from rclpy.action import ActionClient
+from waypoint_navigation.action import NavToWaypoint
+from waypoint_navigation.srv import GetWaypoints, GetStableRoute
+from whycode_interfaces.msg import MarkerArray
+
+CRITICAL_WINDOW = 55.0   # s from lift-off
+SAFETY = 0.3             # s, switch slightly before the hard limit
+MIN_FOR_SAVE = 3.6       # s needed on arrival to finish Visit + descent + Save
+Z_VISIT, Z_SAVE, Z_LAND = 13.0, 14.0, 15.0   # Z_LAND (>=14.5) tells the server to land
+
+
+class PicoClient(Node):
+    def __init__(self):
+        super().__init__('pico_client')
+        self.srv_client = self.create_client(GetWaypoints, 'get_waypoints')
+        self.stable_client = self.create_client(GetStableRoute, 'get_stable_route')
+        self.action_client = ActionClient(self, NavToWaypoint, 'waypoint_navigation')
+        self.create_subscription(MarkerArray, '/whycode_node/markers', self.marker_cb, 1)
+        self.z_ground = None
+        self.t0 = None              # mission clock start (lift-off or earlier)
+        self.last_pos = None        # from action feedback
+        self.marker_pos = None
+
+    # ---------- clock ----------
+    def marker_cb(self, msg):
+        if not msg.markers:
+            return
+        p = msg.markers[0].position.position
+        self.marker_pos = (p.x, p.y, p.z)
+        if self.z_ground is None or (self.t0 is None and p.z > self.z_ground):
+            self.z_ground = p.z           # highest z seen on the ground
+        elif self.t0 is None and p.z < self.z_ground - 0.08:
+            self.t0 = time.time()
+            self.get_logger().info('Lift-off detected, critical clock started')
+
+    def elapsed(self):
+        return 0.0 if self.t0 is None else time.time() - self.t0
+
+    def deadline_hit(self):
+        return self.t0 is not None and self.elapsed() >= CRITICAL_WINDOW - SAFETY
+
+    def feedback_cb(self, fb_msg):
+        p = fb_msg.feedback.current_waypoint.pose.position
+        self.last_pos = (p.x, p.y, p.z)
+
+    # ---------- goals ----------
+    def spin_until(self, fut, deadline=False):
+        while rclpy.ok() and not fut.done():
+            rclpy.spin_once(self, timeout_sec=0.02)
+            if deadline and self.deadline_hit():
+                return False
+        return True
+
+    def fly(self, x, y, z, hover, deadline=False):
+        '''returns True if the goal succeeded, False if it was cancelled for the Switch'''
+        goal = NavToWaypoint.Goal()
+        goal.waypoint.position.x, goal.waypoint.position.y, goal.waypoint.position.z = x, y, z
+        goal.waypoint.orientation.w = 1.0
+        goal.hover = hover
+        send_f = self.action_client.send_goal_async(goal, feedback_callback=self.feedback_cb)
+        self.spin_until(send_f)
+        handle = send_f.result()
+        if not handle.accepted:
+            self.get_logger().error('goal rejected')
+            return False
+        res_f = handle.get_result_async()
+        if self.spin_until(res_f, deadline):
+            return True
+        # Switch while a goal is in flight: cancel and wait for it to finish
+        self.get_logger().warn(f'55 s window over at t={self.elapsed():.1f}s -> cancelling goal')
+        cf = handle.cancel_goal_async()
+        self.spin_until(cf)
+        self.spin_until(res_f)
+        return False
+
+    def save(self, x, y, name, deadline=False):
+        if deadline and CRITICAL_WINDOW - SAFETY - self.elapsed() < MIN_FOR_SAVE:
+            self.get_logger().warn(f'not enough time left to save {name}')
+            return False
+        if not self.fly(x, y, Z_VISIT, True, deadline):
+            return False
+        self.get_logger().info(f'{name}: visit done t={self.elapsed():.1f}s')
+        if deadline and CRITICAL_WINDOW - SAFETY - self.elapsed() < 2.8:
+            self.get_logger().warn(f'no time left for the save at {name}')
+            return False
+        if not self.fly(x, y, Z_SAVE, True, deadline):
+            return False
+        self.get_logger().info(f'{name}: SAVED t={self.elapsed():.1f}s')
+        return True
+
+    # ---------- mission ----------
+    def run(self):
+        while not self.srv_client.wait_for_service(timeout_sec=1.0):
+            self.get_logger().info('Waiting for waypoint service...')
+        f = self.srv_client.call_async(GetWaypoints.Request(get_waypoints=True))
+        rclpy.spin_until_future_complete(self, f)
+        res = f.result()
+        route = list(zip(res.waypoints.poses, res.marker_ids))
+        self.get_logger().info('Critical route: ' + ' -> '.join(res.marker_ids))
+
+        while not self.action_client.wait_for_server(timeout_sec=0.2):
+            rclpy.spin_once(self, timeout_sec=0.0)
+        if self.t0 is None:               # server is up => lift-off is now; never start late
+            self.t0 = time.time()
+            self.get_logger().info('Action server up, critical clock started')
+
+        # ---- critical phase ----
+        saved = 0
+        for pose, tag in route:
+            p = pose.position
+            if tag.endswith('_survivor'):
+                if not self.save(p.x, p.y, tag[:-9], deadline=True):
+                    break
+                saved += 1
+            elif not self.fly(p.x, p.y, Z_VISIT, False, deadline=True):
+                break
+        self.get_logger().info(f'SWITCH at t={self.elapsed():.1f}s, critical saved: {saved}')
+
+        # ---- stable phase ----
+        pos = self.last_pos or self.marker_pos
+        while not self.stable_client.wait_for_service(timeout_sec=1.0):
+            self.get_logger().info('Waiting for stable route service...')
+        req = GetStableRoute.Request()
+        req.start.x, req.start.y, req.start.z = float(pos[0]), float(pos[1]), float(pos[2])
+        f = self.stable_client.call_async(req)
+        rclpy.spin_until_future_complete(self, f)
+        res = f.result()
+        self.get_logger().info('Stable route: ' + ' -> '.join(res.marker_ids))
+
+        for pose, tag in zip(res.waypoints.poses, res.marker_ids):
+            p = pose.position
+            if tag.endswith('_survivor'):
+                self.save(p.x, p.y, tag[:-9])
+            elif tag == 'F6_home':
+                self.fly(p.x, p.y, Z_VISIT, True)      # 1 s hover over F6
+                self.get_logger().info(f'Hover at F6 done t={self.elapsed():.1f}s, landing')
+                self.fly(p.x, p.y, Z_LAND, True)       # server lands
+            else:
+                self.fly(p.x, p.y, Z_VISIT, False)
+        self.get_logger().info(f'Mission complete, landed at t={self.elapsed():.1f}s')
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = PicoClient()
+    try:
+        node.run()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()
